@@ -387,7 +387,7 @@ internal static class CheaterRoster
     // Bot profiles usually have no GroupId, so a squad is only known by its BotsGroup. Faction allies are deliberately not friends.
     internal static bool IsFriendly(Player bot, Player? other)
     {
-        if (other is null || other == bot)
+        if (other is null || other == bot || BtrGuard.IsBtr(other))
             return true;
         if (!string.IsNullOrEmpty(bot.GroupId) && other.GroupId == bot.GroupId)
             return true;

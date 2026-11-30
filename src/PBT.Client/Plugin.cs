@@ -45,6 +45,23 @@ public sealed class Plugin : BaseUnityPlugin
 
     internal static void Report(string message) => log?.LogWarning(message);
 
+    private static readonly Dictionary<string, (float Next, int Hidden)> repeats = new();
+
+    // Per-frame catches would log every frame. Full stack the first time, then a count once a minute.
+    internal static void ReportEvery(string label, Exception ex)
+    {
+        float now = UnityEngine.Time.realtimeSinceStartup;
+        repeats.TryGetValue(label, out var seen);
+        if (now < seen.Next)
+        {
+            repeats[label] = (seen.Next, seen.Hidden + 1);
+            return;
+        }
+        string more = seen.Hidden > 0 ? $" ({seen.Hidden} repeats hidden)" : "";
+        log?.LogWarning($"{label}{more}: {ex}");
+        repeats[label] = (now + 60, 0);
+    }
+
     internal static void Trace(string message) => log?.LogInfo(message);
 
     private void Awake()
@@ -71,6 +88,14 @@ public sealed class Plugin : BaseUnityPlugin
             harmony.Patch(killed, prefix: new HarmonyMethod(typeof(Plugin), nameof(Killed)));
             harmony.Patch(view, prefix: new HarmonyMethod(typeof(Plugin), nameof(View)));
             DeathProfileUi.Install(harmony);
+            try
+            {
+                BtrGuard.Install(harmony);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning("BTR guard disabled. " + ex.Message);
+            }
             HideoutAccessGate.Install(harmony);
             try
             {
@@ -358,7 +383,7 @@ public sealed class Plugin : BaseUnityPlugin
         }
         catch (Exception ex)
         {
-            Report("Raid observation checkpoint failed: " + ex.Message);
+            ReportEvery("Raid observation checkpoint failed", ex);
         }
 
         try
@@ -367,7 +392,7 @@ public sealed class Plugin : BaseUnityPlugin
         }
         catch (Exception ex)
         {
-            Report("Map online indicator update failed: " + ex.Message);
+            ReportEvery("Map online indicator update failed", ex);
         }
 
         try
@@ -376,7 +401,7 @@ public sealed class Plugin : BaseUnityPlugin
         }
         catch (Exception ex)
         {
-            Report("Cheater update failed: " + ex.Message);
+            ReportEvery("Cheater update failed", ex);
         }
 
         try
@@ -385,7 +410,7 @@ public sealed class Plugin : BaseUnityPlugin
         }
         catch (Exception ex)
         {
-            Report("Connection simulation failed: " + ex.Message);
+            ReportEvery("Connection simulation failed", ex);
         }
     }
 
@@ -398,7 +423,7 @@ public sealed class Plugin : BaseUnityPlugin
         }
         catch (Exception ex)
         {
-            Report("Connection movement failed: " + ex.Message);
+            ReportEvery("Connection movement failed", ex);
         }
     }
 
