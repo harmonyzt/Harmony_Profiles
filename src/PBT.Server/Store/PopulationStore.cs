@@ -1210,8 +1210,22 @@ public sealed partial class PopulationStore(
 
         foreach (var (account, career, session) in storyGear)
             GenerateStoryRegear(account, career, session);
-        foreach (var request in gear)
-            GenerateRequestedGear(request);
+        var gearClock = System.Diagnostics.Stopwatch.StartNew();
+        for (int i = 0; i < gear.Count; i++)
+        {
+            if (gearClock.ElapsedMilliseconds >= GearBudgetMs)
+            {
+                lock (gate)
+                    for (; i < gear.Count; i++)
+                        RequeueGear(gear[i], DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                break;
+            }
+
+            long started = gearClock.ElapsedMilliseconds;
+            GenerateRequestedGear(gear[i]);
+            Interlocked.Add(ref gearGenMs, gearClock.ElapsedMilliseconds - started);
+        }
+
         CompactIfQuiet();
     }
 

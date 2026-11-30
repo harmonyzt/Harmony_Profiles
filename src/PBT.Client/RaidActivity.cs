@@ -266,6 +266,15 @@ internal static class RaidActivity
         {
             Plugin.Report("Raid observation finalization failed: " + ex.Message);
         }
+
+        try
+        {
+            Cheaters.CheaterRoster.RaidEnded();
+        }
+        catch (Exception ex)
+        {
+            Plugin.Report("Cheater cleanup failed: " + ex.Message);
+        }
     }
 
     private static void EndCore()

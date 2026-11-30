@@ -16,12 +16,9 @@ public sealed partial class PopulationStore
 
     private void ConfigureRequiredApbs(Harmony owner)
     {
-        var assembly =
-            AppDomain
-                .CurrentDomain.GetAssemblies()
-                .FirstOrDefault(a =>
-                    a.GetName().Name?.Contains("progressivebotsystem", StringComparison.OrdinalIgnoreCase) == true
-                )
+        var assembly = AppDomain
+            .CurrentDomain.GetAssemblies()
+            .FirstOrDefault(a => a.GetName().Name?.Contains("progressivebotsystem", StringComparison.OrdinalIgnoreCase) == true)
             ?? throw new InvalidOperationException("PBT requires Acid's Progressive Bot System.");
         gearFactory = new ApbsGearFactory(assembly, owner, json);
         InstallRaidLoadout(owner);
@@ -258,6 +255,13 @@ public sealed partial class PopulationStore
         return result;
     }
 
+    // Caller holds the gate. Budget ran out, so the request goes back to the queue for the next checkpoint.
+    private void RequeueGear(GearRequest request, long now)
+    {
+        request.Career.NextGearAttemptUtc = now;
+        gearRequests.TryAdd(request.Career.Id, request.Session);
+    }
+
     // Runs without the gate. APBS serializes itself through ApbsGearFactory's own lock.
     private void GenerateRequestedGear(GearRequest request)
     {
@@ -313,8 +317,7 @@ public sealed partial class PopulationStore
             throw new InvalidOperationException("APBS PMC equipment services are unavailable.");
         }
 
-        // SPT's own cloner. A JSON round trip churned megabytes per regear.
-        var isolated = cloner.Clone(source) ?? throw new InvalidDataException("Cannot clone PMC inventory template.");
+        var isolated = IsolatedTemplate(career.Side, source);
         // Rack guns are favourites, not what the account can afford today. A broke rebuy is the bottom tier, scav-grade gear.
         int shift =
             extraTiers > 0 ? TierBoost(career) + extraTiers
@@ -350,14 +353,35 @@ public sealed partial class PopulationStore
     }
 
     // Nothing sets gearSession after a restart until the first spawn or view.
+    // The template clone was about 3 MB of the 3.7 MB each regear allocated. APBS only reads it (a first run
+    // normalises it, then it never changes again), so one private copy per side serves every regear.
+    private readonly Dictionary<string, (BotType Source, BotType Copy)> templateCopies = new();
+
+    private BotType IsolatedTemplate(string side, BotType source)
+    {
+        lock (templateCopies)
+        {
+            if (!templateCopies.TryGetValue(side, out var known) || !ReferenceEquals(known.Source, source))
+                templateCopies[side] = known = (
+                    source,
+                    cloner.Clone(source) ?? throw new InvalidDataException("Cannot clone PMC inventory template.")
+                );
+            return known.Copy;
+        }
+    }
+
     private MongoId? GearSession() => gearSession ??= saves.GetProfiles().Keys.Select(k => (MongoId?)k).FirstOrDefault();
 
-    private const int GearBatch = 10;
+    // One APBS roll is far cheaper than the 30 s checkpoint, so the old cap of 10 held regears to 600 per half hour. Measured about 3 to 8 ms each.
+    // The checkpoint stops generating once GearBudgetMs is spent and hands the rest back.
+    private const int GearBatch = 150;
+    private const int GearBudgetMs = 8000;
     private const int UpgradeSlots = 3;
 
     // queued, skipped at take, APBS failed, stale after APBS, applied, apply failed
     private readonly long[] gearStats = new long[6];
     private long gearStatsUtc;
+    private long gearGenMs;
 
     private void ProcessPendingGear(long now)
     {
@@ -408,7 +432,7 @@ public sealed partial class PopulationStore
                     .ThenByDescending(c => c.IsOnline)
                     .ThenBy(c => c.LastGearUpdateUtc)
                     .ThenBy(c => c.AccountId)
-                    .Take(GearBatch - shoppers.Count)
+                    .Take(Math.Max(0, GearBatch - gearRequests.Count - shoppers.Count))
             )
         )
             if (gearRequests.TryAdd(career.Id, session))
@@ -421,10 +445,11 @@ public sealed partial class PopulationStore
             gearStatsUtc = now;
             logger.Info(
                 $"[PBT] Gear worker: {due.Count} due ({due.Count(c => c.NeedsRegear)} dead), {population.Careers.Values.Count(c => !c.Retired && c.NeedsRegear)} dead in total, {population.Careers.Values.Count(c => !c.Retired && WaitingForGear(c, now))} held by the regear delay, "
-                    + $"last 30 min queued {gearStats[0]}, skipped {gearStats[1]}, APBS failed {gearStats[2]}, stale {gearStats[3]}, applied {gearStats[4]}, apply failed {gearStats[5]}."
+                    + $"last 30 min {gearGenMs / Math.Max(1, gearStats[4] + gearStats[2] + gearStats[3] + gearStats[5])} ms per regear, queued {gearStats[0]}, skipped {gearStats[1]}, APBS failed {gearStats[2]}, stale {gearStats[3]}, applied {gearStats[4]}, apply failed {gearStats[5]}."
             );
 
             Array.Clear(gearStats);
+            gearGenMs = 0;
         }
     }
 }

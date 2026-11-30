@@ -238,6 +238,27 @@ internal static class CheaterRoster
             player.Move(mover.TurnMove());
     }
 
+    private static readonly List<KeyValuePair<int, (Player? Player, string State)>> reportedScratch = new();
+
+    // Destroyed bots stay reachable through these until the next raid starts, which keeps their whole object graphs alive in the menu.
+    internal static void RaidEnded()
+    {
+        reported.Clear();
+        reportedScratch.Clear();
+        lastHit.Clear();
+        attackers.Clear();
+        shotAt.Clear();
+        watched.Clear();
+        speeders.Clear();
+        spinners.Clear();
+        driven.Clear();
+        aims.Clear();
+        airborne.Clear();
+        alive.Clear();
+        containers = null;
+        CheaterMind.Clear();
+    }
+
     internal static void RaidStarted(string raid)
     {
         raidId = raid;
@@ -685,7 +706,8 @@ internal static class CheaterRoster
     private static bool ReloadFromBackpack(BotOwner owner, BotReload reload)
     {
         if (
-            owner.WeaponManager?.CurrentWeapon is not { ReloadMode: EFT.InventoryLogic.Weapon.EReloadMode.ExternalMagazine } weapon
+            owner.WeaponManager?.CurrentWeapon
+                is not { ReloadMode: EFT.InventoryLogic.Weapon.EReloadMode.ExternalMagazine } weapon
             || weapon.GetMagazineSlot() is not { } slot
             || owner.GetPlayer?.InventoryController is not { } inventory
             || reload.ShootController?.CanStartReload() != true
@@ -695,7 +717,10 @@ internal static class CheaterRoster
         packed.Clear();
         inventory.GetAcceptableItemsNonAlloc(backpackSlot, packed, mag => mag.Count > 0 && slot.CanAccept(mag));
         foreach (var mag in packed)
-            if ((best is null || mag.Count > best.Count) && ItemManipulator.CheckMoveIgnoringTargetItem(mag, slot, inventory).Succeeded)
+            if (
+                (best is null || mag.Count > best.Count)
+                && ItemManipulator.CheckMoveIgnoringTargetItem(mag, slot, inventory).Succeeded
+            )
                 best = mag;
         packed.Clear();
         if (best is null)
@@ -799,12 +824,7 @@ internal static class CheaterRoster
             return;
         if (!aims.TryGetValue(shooter, out var target))
             target = shooter.AIData?.BotOwner?.Memory?.GoalEnemy?.Person as Player;
-        if (
-            target == null
-            || target.HealthController?.IsAlive != true
-            || Spares(shooter, target)
-            || IsFriendly(shooter, target)
-        )
+        if (target == null || target.HealthController?.IsAlive != true || Spares(shooter, target) || IsFriendly(shooter, target))
             return;
 
         var aim = AimOf(shooter);
@@ -896,7 +916,10 @@ internal static class CheaterRoster
         }
         OrbitCompat.KeepAwake(alive);
 
-        foreach (var pair in reported.ToList())
+        // See() rewrites reported, so walk a reused copy instead of allocating one per frame.
+        reportedScratch.Clear();
+        reportedScratch.AddRange(reported);
+        foreach (var pair in reportedScratch)
             if (pair.Value.State == "Spawned" && pair.Value.Player?.HealthController?.IsAlive != true)
                 See(pair.Value.Player, "Died", pair.Key);
 
