@@ -28,12 +28,13 @@ internal static class ApbsIntegration
     [ThreadStatic]
     internal static Scope? Current;
     private static MethodInfo? prefix;
-    private static MethodInfo? relative;
+    private static MethodInfo? population;
+    private static object? tierHelper;
+    private static MethodInfo? tierMethod;
     private static MethodInfo? levelMethod;
     private static MethodInfo? nameMethod;
     private static MethodInfo? editionMethod;
     private static MethodInfo? editionPrefix;
-    private static Func<double, double, int, double, int>? sample;
     private const string Owner = "com.local.pbt.apbs";
 
     internal static void Install(Harmony harmony, Assembly apbs)
@@ -51,35 +52,31 @@ internal static class ApbsIntegration
             "Prefix",
             [typeof(RandomisedBotLevelResult).MakeByRefType(), typeof(MinMax<int>), typeof(BotGenerationDetails), typeof(BotBase)]
         );
-        relative = AccessTools.Method(
-            type,
-            "GetRelativePmcBotLevelRange",
+        population = AccessTools.Method(
+            apbs.GetType("ProgressiveBotSystem.Helpers.BotLevelPopulationHelper"),
+            "GenerateLevel",
             [typeof(BotGenerationDetails), typeof(MinMax<int>), typeof(int)]
         );
-
-        var choose = AccessTools.Method(type, "ChooseBotLevel", [typeof(double), typeof(double), typeof(int), typeof(double)]);
+        var tierHelperField = AccessTools.Field(type, "_tierHelper");
+        tierHelper = tierHelperField?.GetValue(null);
+        tierMethod = tierHelper is null ? null : AccessTools.Method(tierHelper.GetType(), "GetTierByLevel", [typeof(int)]);
         if (
             prefix?.ReturnType != typeof(bool)
-            || relative?.ReturnType != typeof(MinMax<int>)
-            || choose?.ReturnType != typeof(int)
+            || population is null
+            || population.IsStatic
+            || population.ReturnType.GetProperty("Level")?.PropertyType != typeof(int)
+            || tierMethod?.ReturnType != typeof(int)
             || !prefix.IsStatic
-            || !relative.IsStatic
-            || !choose.IsStatic
         )
         {
             throw new MissingMethodException("APBS synchronous level contract differs from the supported shape.");
         }
 
         var calls = Calls(prefix);
-        int rangeIndex = calls.FindIndex(m => m == relative),
-            chooseIndex = calls.FindIndex(m => m == choose);
-        if (
-            rangeIndex < 0
-            || chooseIndex <= rangeIndex
-            || !calls.Skip(chooseIndex + 1).Any(m => m.Name == "GetTierByLevel" && m.DeclaringType?.Assembly == apbs)
-        )
+        int levelIndex = calls.FindIndex(m => m == population);
+        if (levelIndex < 0 || !calls.Skip(levelIndex + 1).Any(m => m == tierMethod))
         {
-            throw new NotSupportedException("APBS tier calculation does not follow the supported range/level sequence.");
+            throw new NotSupportedException("APBS tier calculation does not follow the supported level sequence.");
         }
 
         levelMethod = AccessTools.Method(typeof(BotLevelGenerator), nameof(BotLevelGenerator.GenerateBotLevel));
@@ -134,13 +131,12 @@ internal static class ApbsIntegration
             throw new NotSupportedException("Account-edition generation has an unsupported owner.");
         }
 
-        sample = choose.CreateDelegate<Func<double, double, int, double, int>>();
         harmony.Patch(
             prepare,
             prefix: new HarmonyMethod(typeof(ApbsIntegration), nameof(Begin)) { priority = Priority.First },
             finalizer: new HarmonyMethod(typeof(ApbsIntegration), nameof(End)) { priority = Priority.Last }
         );
-        harmony.Patch(relative, postfix: new HarmonyMethod(typeof(ApbsIntegration), nameof(Range)));
+        harmony.Patch(population, postfix: new HarmonyMethod(typeof(ApbsIntegration), nameof(Range)));
         harmony.Patch(prefix, postfix: new HarmonyMethod(typeof(ApbsIntegration), nameof(LevelFinished)));
         harmony.Patch(nameMethod, prefix: new HarmonyMethod(typeof(ApbsIntegration), nameof(Name)));
         harmony.Patch(
@@ -157,7 +153,7 @@ internal static class ApbsIntegration
             return false;
         }
 
-        foreach (var method in new[] { levelMethod!, nameMethod!, prefix!, relative! })
+        foreach (var method in new[] { levelMethod!, nameMethod!, prefix!, population! })
         {
             var patches = Harmony.GetPatchInfo(method);
             if (patches is null)
@@ -234,20 +230,24 @@ internal static class ApbsIntegration
         }
     }
 
-    private static void Range(ref MinMax<int> __result)
+    // APBS rolled a level for this PMC. Swap in the career nearest to it; LevelFinished writes the career's level.
+    private static void Range(object __result, MinMax<int> templateBounds)
     {
         var scope = Current;
         var store = PopulationStore.Active;
-        if (scope is null || store?.Ready != true || __result is null || __result.Min < 1 || __result.Max < __result.Min)
+        if (scope is null || scope.Career is not null || store?.Ready != true || templateBounds is null)
         {
             return;
         }
 
         try
         {
-            if (!store.SelectApbsCareer(scope, __result.Min, __result.Max, sample!))
+            int rolled = (int)__result.GetType().GetProperty("Level")!.GetValue(__result)!;
+            int window = Math.Max(6, rolled / 3);
+            int min = Math.Max(Math.Max(1, templateBounds.Min), rolled - window);
+            int max = Math.Min(templateBounds.Max, rolled + window);
+            if (max < min || !store.SelectApbsCareer(scope, min, max, rolled))
                 return;
-            __result = new(scope.Level, scope.Level);
         }
         catch (Exception ex)
         {
@@ -255,7 +255,7 @@ internal static class ApbsIntegration
         }
     }
 
-    private static void LevelFinished(ref RandomisedBotLevelResult __0, bool __result)
+    private static void LevelFinished(ref RandomisedBotLevelResult __0, bool __result, BotGenerationDetails botGenerationDetails, BotBase bot)
     {
         var scope = Current;
         if (scope?.Career is null)
@@ -263,7 +263,7 @@ internal static class ApbsIntegration
             return;
         }
 
-        if (__result || __0?.Level != scope.Level)
+        if (__result)
         {
             PopulationStore.Active?.ReleaseApbsReservation(scope.Session, scope.Career.Id);
             scope.Career = null;
@@ -273,6 +273,16 @@ internal static class ApbsIntegration
 
         scope.LevelConfirmed = true;
         __0 = new() { Level = scope.Level, Exp = scope.Experience };
+
+        // APBS stored the tier of its own roll, not of the career's level.
+        int tier = (int)tierMethod!.Invoke(tierHelper, [scope.Level])!;
+        botGenerationDetails.ExtensionData ??= new();
+        botGenerationDetails.ExtensionData["Tier"] = tier;
+        if (bot.Info is { } info)
+        {
+            info.ExtensionData ??= new();
+            info.ExtensionData["Tier"] = tier;
+        }
     }
 
     private static bool Name(ref string __result)
@@ -386,7 +396,7 @@ public sealed partial class PopulationStore
         ApbsIntegration.Scope scope,
         int minimum,
         int maximum,
-        Func<double, double, int, double, int> sampler
+        int rolled
     )
     {
         lock (gate)
@@ -463,7 +473,6 @@ public sealed partial class PopulationStore
             }
             else
             {
-                int rolled = sampler(minimum, maximum, 1, 1.15);
                 int distance = candidates.Min(c => Math.Abs(c.Level - rolled));
 
                 // Slack lets queueing and transiting careers beat an exact level match.

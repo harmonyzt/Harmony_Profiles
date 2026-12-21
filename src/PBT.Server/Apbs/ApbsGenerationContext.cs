@@ -11,7 +11,7 @@ internal static class ApbsGenerationContext
     internal static void Install(Assembly apbs, Harmony owner)
     {
         var type =
-            apbs.GetType("ProgressiveBotSystem.Models.RaidInformation")
+            apbs.GetType("ProgressiveBotSystem.Globals.RaidInformation")
             ?? throw new MissingMemberException("APBS raid context unavailable.");
         var contracts = new[]
         {
